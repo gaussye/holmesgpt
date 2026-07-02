@@ -1770,6 +1770,95 @@ class TestStdio:
         for expected in expected_in_response:
             assert expected in result.data
 
+    def test_run_tool_strips_null_optional_params(
+        self, monkeypatch, suppress_migration_warnings
+    ):
+        """Some LLMs emit explicit `null` for optional parameters that were not
+        set (instead of omitting the key). Strict MCP servers such as GitHub's
+        official github-mcp-server reject a `null` value for an optional
+        string/enum parameter (e.g. `parameter ref is not of type string, is
+        <nil>`). RemoteMCPTool._invoke_async must strip null-valued keys before
+        calling session.call_tool so optional params are treated as omitted.
+        """
+        tool = Tool(
+            name="get_file_contents",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "owner": {"type": "string"},
+                    "repo": {"type": "string"},
+                    "path": {"type": "string"},
+                    "ref": {"type": "string"},
+                    "sha": {"type": "string"},
+                },
+                "required": ["owner", "repo", "path"],
+            },
+            description="Test tool",
+        )
+
+        mock_toolset = RemoteMCPToolset(
+            name="test_toolset",
+            description="Test toolset",
+            config={
+                "mode": "stdio",
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-everything"],
+            },
+        )
+
+        async def mock_get_server_tools():
+            return ListToolsResult(tools=[])
+
+        monkeypatch.setattr(mock_toolset, "_get_server_tools", mock_get_server_tools)
+        mock_toolset.prerequisites_callable(config=mock_toolset.config)
+
+        mcp_tool = RemoteMCPTool.create(tool, mock_toolset)
+
+        mock_session = AsyncMock()
+        mock_session.initialize = AsyncMock(return_value=None)
+        call_tool_result = CallToolResult(
+            content=[TextContent(type="text", text="file contents")],
+            isError=False,
+        )
+        mock_session.call_tool = AsyncMock(return_value=call_tool_result)
+
+        mock_client_context, mock_session_context = self._setup_mocks(mock_session)
+        client_patch, session_patch = self._patch_clients(
+            mock_client_context, mock_session_context
+        )
+
+        params_with_explicit_nulls = {
+            "owner": "gaussye",
+            "repo": "holmesgpt-aiops-stack",
+            "path": "demo/oom-app/leak.py",
+            "ref": None,
+            "sha": None,
+        }
+
+        with client_patch, session_patch:
+            result = asyncio.run(
+                mcp_tool._invoke_async(params_with_explicit_nulls, None)
+            )
+
+        assert result.status == StructuredToolResultStatus.SUCCESS
+
+        # The MCP server must never receive keys with a null value: they
+        # should be stripped so the server treats them as omitted/optional.
+        call_args = mock_session.call_tool.call_args
+        actual_name, actual_params = call_args.args
+        assert actual_name == "get_file_contents"
+        assert "ref" not in actual_params
+        assert "sha" not in actual_params
+        assert actual_params == {
+            "owner": "gaussye",
+            "repo": "holmesgpt-aiops-stack",
+            "path": "demo/oom-app/leak.py",
+        }
+
+        # The original params (including the nulls) are still surfaced on the
+        # result for observability/debugging purposes.
+        assert result.params == params_with_explicit_nulls
+
     def test_list_tools(self, monkeypatch, suppress_migration_warnings):
         mock_session = AsyncMock()
         mock_session.initialize = AsyncMock(return_value=None)

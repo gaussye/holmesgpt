@@ -515,10 +515,20 @@ class RemoteMCPTool(Tool):
     async def _invoke_async(
         self, params: Dict, request_context: Optional[Dict[str, Any]]
     ) -> StructuredToolResult:
+        # Some LLMs (e.g. via strict/structured function-calling modes) emit an
+        # explicit `null` for optional parameters that were not set, instead of
+        # omitting the key entirely. Several MCP servers (e.g. GitHub's official
+        # github-mcp-server) validate their JSON schema strictly and reject a
+        # `null` value for an optional string/enum parameter (error like
+        # `parameter ref is not of type string, is <nil>`), even though omitting
+        # the key entirely is valid. Strip null-valued keys before dispatching
+        # the call so optional parameters are actually treated as "not provided".
+        call_params = {k: v for k, v in params.items() if v is not None}
+
         async with get_initialized_mcp_session(
             self.toolset, request_context
         ) as session:
-            tool_result = await session.call_tool(self.name, params)
+            tool_result = await session.call_tool(self.name, call_params)
 
         text_chunks = [
             self._extract_text_from_content_block(c) for c in tool_result.content
